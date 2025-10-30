@@ -1,0 +1,887 @@
+
+# YOUR HEADER: Next is the deno plan as sketch from the composer to replace the ai sdk server
+Analyzing the streaming implementation and long-running request handling. Checking how the Vercel AI SDK handles extended connections.
+
+
+[4 tools called]
+
+Checking the exact SSE format and artifact streaming:
+
+
+[4 tools called]
+
+## Plan: Integrate Deno backend with AI-Chatbot for full artifact support and long-running requests
+
+### How Vercel AI SDK handles long-running requests
+
+The SDK uses `resumable-stream` with Redis:
+
+1. Initial request: `/api/chat` starts streaming; chunks are buffered in Redis via `streamContext.resumableStream(streamId, ...)`
+2. Timeout handling: If the HTTP connection times out, the stream continues in Redis
+3. Resume mechanism: The client polls `/api/chat/[id]/stream` to resume the stream
+4. Client-side: `use-auto-resume.ts` handles the resume logic
+
+Important: SSE alone cannot handle 10+ minute connections reliably. You need a resume mechanism.
+
+---
+
+## Changes needed
+
+### Part 1: Deno backend changes
+
+#### 1.1 SSE format — match `JsonToSseTransformStream` exactly
+
+Your Deno backend must emit SSE chunks in this exact format:
+
+```typescript
+// Text streaming chunks
+data: {"type":"text-delta","textDelta":"Hello"}
+data: {"type":"text-delta","textDelta":" world"}
+
+// Tool call chunks
+data: {"type":"tool-call","toolCallId":"...","toolName":"createDocument"}
+data: {"type":"tool-call","toolCallId":"...","args":{"title":"...","kind":"text"}}
+
+// Artifact data chunks (CRITICAL for artifacts)
+data: {"type":"data-kind","data":"text","transient":true}
+data: {"type":"data-id","data":"uuid-here","transient":true}
+data: {"type":"data-title","data":"Document title","transient":true}
+data: {"type":"data-clear","data":null,"transient":true}
+data: {"type":"data-textDelta","data":"content chunk","transient":true}
+data: {"type":"data-codeDelta","data":"code chunk","transient":true}
+data: {"type":"data-sheetDelta","data":"csv chunk","transient":true}
+data: {"type":"data-finish","data":null,"transient":true}
+
+// Usage/metadata
+data: {"type":"data-usage","data":{"inputTokens":10,"outputTokens":20}}
+
+// Finish
+data: {"type":"finish","finishReason":"stop","usage":{...}}
+```
+
+#### 1.2 Deno backend implementation structure
+
+```typescript
+// In your Deno backend server
+export async function POST(req: Request) {
+  const { model, messages, system, tools } = await req.json();
+  
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        // 1. Stream AI response
+        const aiStream = await streamFromAIProvider(model, messages, system);
+        
+        // 2. For each text chunk
+        for await (const chunk of aiStream.textStream) {
+          if (chunk.type === 'text-delta') {
+            const sse = `data: ${JSON.stringify({
+              type: 'text-delta',
+              textDelta: chunk.textDelta
+            })}\n\n`;
+            controller.enqueue(encoder.encode(sse));
+          }
+        }
+        
+        // 3. Handle tool calls (for artifacts)
+        for await (const toolCall of aiStream.toolCalls) {
+          if (toolCall.toolName === 'createDocument') {
+            // Emit artifact initialization chunks
+            controller.enqueue(encoder.encode(
+              `data: ${JSON.stringify({
+                type: 'data-kind',
+                data: toolCall.args.kind,
+                transient: true
+              })}\n\n`
+            ));
+            
+            controller.enqueue(encoder.encode(
+              `data: ${JSON.stringify({
+                type: 'data-id',
+                data: toolCall.args.id,
+                transient: true
+              })}\n\n`
+            ));
+            
+            // Generate artifact content stream
+            await streamArtifactContent(toolCall.args.kind, toolCall.args.title, controller);
+          }
+        }
+        
+        // 4. Send finish
+        controller.enqueue(encoder.encode(
+          `data: ${JSON.stringify({
+            type: 'finish',
+            finishReason: 'stop'
+          })}\n\n`
+        ));
+        controller.close();
+        
+      } catch (error) {
+        controller.error(error);
+      }
+    }
+  });
+  
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+      // Increase timeout for long-running requests
+      'X-Accel-Buffering': 'no', // Disable buffering in Nginx
+    },
+  });
+}
+
+// Helper function to stream artifact content
+async function streamArtifactContent(
+  kind: 'text' | 'code' | 'sheet' | 'image',
+  title: string,
+  controller: ReadableStreamDefaultController
+) {
+  const encoder = new TextEncoder();
+  
+  // Clear artifact first
+  controller.enqueue(encoder.encode(
+    `data: ${JSON.stringify({
+      type: 'data-clear',
+      data: null,
+      transient: true
+    })}\n\n`
+  ));
+  
+  // Stream artifact content based on kind
+  const artifactStream = await generateArtifact(kind, title);
+  
+  for await (const chunk of artifactStream) {
+    const dataType = `data-${kind}Delta`; // data-textDelta, data-codeDelta, etc.
+    
+    controller.enqueue(encoder.encode(
+      `data: ${JSON.stringify({
+        type: dataType,
+        data: chunk,
+        transient: true
+      })}\n\n`
+    ));
+  }
+  
+  // Signal finish
+  controller.enqueue(encoder.encode(
+    `data: ${JSON.stringify({
+      type: 'data-finish',
+      data: null,
+      transient: true
+    })}\n\n`
+  ));
+}
+```
+
+#### 1.3 Long-running request handling
+
+Option A: Polling (if Redis unavailable)
+
+```typescript
+// In your Deno backend
+export async function POST(req: Request) {
+  const { chatId, taskId } = await req.json();
+  
+  // Store task status in database
+  await db.execute({
+    sql: "INSERT INTO tasks (id, chatId, status) VALUES (?, ?, 'pending')",
+    args: [taskId, chatId]
+  });
+  
+  // Start async task processing
+  processTaskAsync(taskId, chatId); // Don't await
+  
+  // Return immediately with task ID
+  return new Response(JSON.stringify({ taskId, status: 'processing' }));
+}
+
+// Separate endpoint for polling
+export async function GET(req: Request) {
+  const { taskId } = getQueryParams(req);
+  const task = await db.execute({
+    sql: "SELECT status, result FROM tasks WHERE id = ?",
+    args: [taskId]
+  });
+  
+  if (task.status === 'completed') {
+    return new Response(JSON.stringify({ status: 'completed', data: task.result }));
+  }
+  
+  return new Response(JSON.stringify({ status: 'pending' }));
+}
+```
+
+Option B: Redis-based resumable streams (recommended)
+
+```typescript
+import { createResumableStreamContext } from 'resumable-stream';
+import { Redis } from 'redis';
+
+// Initialize Redis connection
+const redis = new Redis(Deno.env.get('REDIS_URL'));
+
+export async function POST(req: Request) {
+  const streamId = generateUUID();
+  const streamContext = createResumableStreamContext({
+    redis: redis,
+    // ... other config
+  });
+  
+  const stream = createStreamingResponse(messages);
+  
+  return new Response(
+    await streamContext.resumableStream(streamId, () => stream),
+    {
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'X-Stream-Id': streamId, // Client needs this for resume
+      }
+    }
+  );
+}
+```
+
+---
+
+### Part 2: AI-Chatbot project changes
+
+#### 2.1 Create custom provider that calls your Deno backend
+
+Create `lib/ai/providers-custom.ts`:
+
+```typescript
+import type { LanguageModel } from 'ai';
+import { customProvider } from 'ai';
+
+// Custom model that proxies to your Deno backend
+export function createCustomDenoModel(modelString: string): LanguageModel {
+  return {
+    provider: 'custom-deno',
+    modelId: modelString,
+    // Override the streamText method to call your backend
+    async doStream(options) {
+      const response = await fetch('https://itera-oak-serve.deno.dev/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${await getBearerToken()}`,
+        },
+        body: JSON.stringify({
+          model: modelString,
+          messages: options.messages,
+          system: options.system,
+        }),
+      });
+      
+      if (!response.ok) {
+        throw new Error(`Backend error: ${response.statusText}`);
+      }
+      
+      // Parse SSE stream
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder();
+      
+      return {
+        stream: (async function* () {
+          if (!reader) return;
+          
+          let buffer = '';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n\n');
+            buffer = lines.pop() || '';
+            
+            for (const line of lines) {
+              if (line.startsWith('data: ')) {
+                const data = JSON.parse(line.slice(6));
+                
+                if (data.type === 'text-delta') {
+                  yield {
+                    type: 'text-delta',
+                    textDelta: data.textDelta,
+                  };
+                } else if (data.type === 'finish') {
+                  yield {
+                    type: 'finish',
+                    finishReason: data.finishReason,
+                    usage: data.usage,
+                  };
+                  return;
+                }
+              }
+            }
+          }
+        })(),
+      };
+    },
+  };
+}
+
+export const customDenoProvider = customProvider({
+  languageModels: {
+    'custom-deno/model': createCustomDenoModel('openai/gpt-4o'),
+  },
+});
+```
+
+#### 2.2 Modify chat route to use custom provider
+
+Update `app/(chat)/api/chat/route.ts`:
+
+```typescript
+import { myProvider } from "@/lib/ai/providers";
+import { customDenoProvider } from "@/lib/ai/providers-custom"; // Add this
+
+// In the POST handler, check if using custom backend
+const useCustomBackend = selectedChatModel.startsWith('custom-deno/');
+
+const result = streamText({
+  model: useCustomBackend 
+    ? customDenoProvider.languageModel(selectedChatModel)
+    : myProvider.languageModel(selectedChatModel),
+  // ... rest of config
+});
+```
+
+#### 2.3 Handle artifact data chunks from your backend
+
+The existing `DataStreamHandler` should work, but ensure your backend emits these exact types:
+
+```typescript
+// From lib/types.ts - ensure your backend emits these:
+{
+  type: 'data-textDelta',
+  data: string,
+  transient: true
+}
+{
+  type: 'data-codeDelta', 
+  data: string,
+  transient: true
+}
+{
+  type: 'data-sheetDelta',
+  data: string,
+  transient: true
+}
+{
+  type: 'data-kind',
+  data: 'text' | 'code' | 'sheet' | 'image',
+  transient: true
+}
+{
+  type: 'data-id',
+  data: string,
+  transient: true
+}
+{
+  type: 'data-title',
+  data: string,
+  transient: true
+}
+{
+  type: 'data-clear',
+  data: null,
+  transient: true
+}
+{
+  type: 'data-finish',
+  data: null,
+  transient: true
+}
+{
+  type: 'data-usage',
+  data: { inputTokens: number, outputTokens: number }
+}
+```
+
+#### 2.4 Add resume endpoint (if using Redis)
+
+If using Redis, add resume support:
+
+```typescript
+// app/(chat)/api/chat/[id]/stream/route.ts
+// Keep existing code, but modify to also check Deno backend streams
+
+const stream = await streamContext.resumableStream(recentStreamId, () => {
+  // If stream is from Deno backend, fetch from there
+  if (streamSource === 'deno-backend') {
+    return fetchDenoBackendStream(streamId);
+  }
+  
+  return emptyDataStream.pipeThrough(new JsonToSseTransformStream());
+});
+```
+
+---
+
+### Part 3: Long-running request strategy
+
+#### Strategy 1: Heartbeat + resume (recommended)
+
+```typescript
+// In your Deno backend SSE stream
+let heartbeatInterval = setInterval(() => {
+  controller.enqueue(encoder.encode(
+    `data: ${JSON.stringify({
+      type: 'ping',
+      timestamp: Date.now()
+    })}\n\n`
+  ));
+}, 30000); // Every 30 seconds
+
+// Client handles pings to keep connection alive
+```
+
+#### Strategy 2: Polling + resume endpoint
+
+```typescript
+// 1. Initial request returns task ID immediately
+POST /api/chat → { taskId: "uuid", status: "processing" }
+
+// 2. Client polls for updates
+GET /api/chat/[id]/stream?taskId=uuid → SSE stream with chunks
+
+// 3. Backend processes task asynchronously and stores chunks
+// 4. Resume endpoint serves buffered chunks
+```
+
+#### Strategy 3: WebSocket (if SSE limitations)
+
+If SSE timeouts persist, use WebSockets:
+
+```typescript
+// Deno backend WebSocket handler
+export async function handleWebSocket(req: Request) {
+  const { socket, response } = Deno.upgradeWebSocket(req);
+  
+  socket.onmessage = async (event) => {
+    const { type, data } = JSON.parse(event.data);
+    
+    if (type === 'chat') {
+      // Stream AI response via WebSocket
+      const aiStream = await streamAI(data.messages);
+      
+      for await (const chunk of aiStream) {
+        socket.send(JSON.stringify({
+          type: 'text-delta',
+          textDelta: chunk.text
+        }));
+      }
+    }
+  };
+  
+  return response;
+}
+```
+
+---
+
+## Summary checklist
+
+### Deno backend must:
+- [x] Emit SSE format: `data: {json}\n\n`
+- [x] Stream chunks incrementally (not buffered)
+- [x] Emit artifact data types (`data-textDelta`, `data-codeDelta`, etc.)
+- [x] Handle tool calls (createDocument, updateDocument)
+- [x] Implement resume mechanism (Redis or polling)
+- [x] Set proper headers (`Content-Type: text/event-stream`)
+
+### AI-Chatbot project must:
+- [x] Create custom provider wrapper for Deno backend
+- [x] Modify `lib/ai/providers.ts` to support custom backend
+- [x] Ensure `DataStreamHandler` processes artifact chunks
+- [x] Add resume endpoint support (if using Redis)
+- [x] Handle SSE parsing from Deno backend
+
+### Long-running request mechanism:
+- [x] Option A: Redis-based resumable streams (best)
+- [x] Option B: Polling + task queue
+- [x] Option C: WebSocket (if SSE fails)
+
+Key insight: Vercel AI SDK uses `resumable-stream` with Redis, not pure SSE. For 10+ minute requests, implement a resume mechanism similar to this pattern.
+
+# YOUR HEADER : How to implement MCP with the current architecture (rn not so many benefits)
+Clarifying the architecture and the relationship between MCP and the current system:
+
+
+[3 tools called]
+
+## Current architecture
+
+We are using Vercel AI SDK's native tool calling, not MCP. Looking at the code:
+
+```193:201:app/(chat)/api/chat/route.ts
+          tools: {
+            getWeather,
+            createDocument: createDocument({ session, dataStream }),
+            updateDocument: updateDocument({ session, dataStream }),
+            requestSuggestions: requestSuggestions({
+              session,
+              dataStream,
+            }),
+          },
+```
+
+And the tool definition:
+
+```16:24:lib/ai/tools/create-document.ts
+export const createDocument = ({ session, dataStream }: CreateDocumentProps) =>
+  tool({
+    description:
+      "Create a document for a writing or content creation activities. This tool will call other functions that will generate the contents of the document based on the title and kind.",
+    inputSchema: z.object({
+      title: z.string(),
+      kind: z.enum(artifactKinds),
+    }),
+```
+
+### How it works
+1. Tools are defined with `tool()` from the `ai` package
+2. Tools are passed directly to `streamText()` in the same process
+3. The LLM selects tools by name and calls them directly
+4. Tool execution is synchronous/async within the Node.js process
+5. This is Vercel AI SDK's built-in tool calling, not a protocol like MCP
+
+## MCP vs Vercel AI SDK tools
+
+| Aspect | Vercel AI SDK tools | MCP servers |
+|--------|---------------------|-------------|
+| Protocol | Direct function calls | JSON-RPC over stdio/HTTP |
+| Communication | In-process function execution | External server process |
+| Transport | None (same process) | stdio, HTTP, SSE |
+| Tool definition | `tool()` function | MCP protocol messages |
+| Integration | Built into `streamText()` | Requires client adapter |
+
+## Can we use MCP on the Deno server?
+
+Yes, but you need an adapter layer.
+
+### Option 1: Bridge MCP to Vercel AI SDK tools (recommended)
+
+Create an MCP adapter that converts MCP tools to Vercel AI SDK tools:
+
+```typescript
+// lib/ai/mcp-adapter.ts
+import { tool } from 'ai';
+import { z } from 'zod';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+// Connect to your MCP server
+const mcpClient = new Client({
+  name: 'deno-backend-mcp',
+  version: '1.0.0',
+}, {
+  capabilities: {},
+});
+
+const transport = new StdioClientTransport({
+  command: 'deno', // or your MCP server command
+  args: ['run', '--allow-net', 'mcp-server.ts'],
+});
+
+await mcpClient.connect(transport);
+
+// Fetch tools from MCP server
+const toolsList = await mcpClient.listTools();
+
+// Convert MCP tools to Vercel AI SDK tools
+export function createMCPTools() {
+  const convertedTools: Record<string, any> = {};
+  
+  for (const mcpTool of toolsList.tools) {
+    convertedTools[mcpTool.name] = tool({
+      description: mcpTool.description || '',
+      parameters: convertMCPSchemaToZod(mcpTool.inputSchema),
+      execute: async (args) => {
+        // Call MCP server
+        const result = await mcpClient.callTool({
+          name: mcpTool.name,
+          arguments: args,
+        });
+        return result.content;
+      },
+    });
+  }
+  
+  return convertedTools;
+}
+
+function convertMCPSchemaToZod(mcpSchema: any): z.ZodSchema {
+  // Convert MCP JSON Schema to Zod schema
+  // This requires mapping MCP schema types to Zod
+  // Implementation depends on your MCP schema structure
+}
+```
+
+### Option 2: Replace the tool system entirely (complex)
+
+Replace Vercel AI SDK tool calling with MCP, which requires:
+- Implementing MCP client integration
+- Handling tool calls through MCP protocol
+- Rewriting artifact handlers to work via MCP
+- Potentially losing some Vercel AI SDK features
+
+## Resumable Redis streams with MCP
+
+Redis streams can be used independently of MCP. You can:
+1. Use MCP for tool calling
+2. Use Redis streams for resumability
+3. Keep them separate
+
+Architecture:
+
+```
+┌─────────────────┐
+│  AI-Chatbot     │
+│  (Next.js)      │
+└────────┬────────┘
+         │
+         │ HTTP/SSE
+         │
+┌────────▼─────────────────────┐
+│  Deno Backend (MCP Server)   │
+│  ┌─────────────────────────┐ │
+│  │  MCP Server             │ │
+│  │  - Exposes tools        │ │
+│  │  - Handles resources    │ │
+│  └─────────────────────────┘ │
+│  ┌─────────────────────────┐ │
+│  │  Redis Stream Manager   │ │
+│  │  - Buffers chunks       │ │
+│  │  - Enables resume       │ │
+│  └─────────────────────────┘ │
+└──────────────────────────────┘
+```
+
+## Building an MCP server for Deno
+
+Based on the [MCP tutorial](https://modelcontextprotocol.io/tutorials/building-mcp-with-llms), here's how to build one:
+
+### Step 1: Install MCP SDK for Deno
+
+```typescript
+// deno.json
+{
+  "imports": {
+    "@modelcontextprotocol/sdk": "npm:@modelcontextprotocol/sdk@^1.0.0"
+  }
+}
+```
+
+### Step 2: Create MCP server
+
+```typescript
+// mcp-server.ts
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'https://deno.land/x/zod/mod.ts';
+
+const server = new Server(
+  {
+    name: 'deno-backend-mcp',
+    version: '1.0.0',
+  },
+  {
+    capabilities: {
+      tools: {},
+      resources: {},
+    },
+  }
+);
+
+// Define tool: createDocument (for artifacts)
+server.setRequestHandler('tools/list', async () => {
+  return {
+    tools: [
+      {
+        name: 'createDocument',
+        description: 'Create a document artifact (text, code, sheet, or image)',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            title: { type: 'string' },
+            kind: { 
+              type: 'string',
+              enum: ['text', 'code', 'sheet', 'image']
+            },
+          },
+          required: ['title', 'kind'],
+        },
+      },
+      {
+        name: 'updateDocument',
+        description: 'Update an existing document artifact',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            description: { type: 'string' },
+          },
+          required: ['id', 'description'],
+        },
+      },
+      // Add other tools...
+    ],
+  };
+});
+
+// Handle tool calls
+server.setRequestHandler('tools/call', async (request) => {
+  const { name, arguments: args } = request.params;
+  
+  if (name === 'createDocument') {
+    // Your existing artifact creation logic
+    const result = await createArtifactDocument(args.title, args.kind);
+    
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            id: result.id,
+            title: result.title,
+            kind: result.kind,
+            content: 'Document created successfully',
+          }),
+        },
+      ],
+    };
+  }
+  
+  // Handle other tools...
+});
+
+// Start server
+const transport = new StdioServerTransport();
+await server.connect(transport);
+```
+
+### Step 3: Bridge MCP to Vercel AI SDK
+
+In your Next.js app:
+
+```typescript
+// lib/ai/mcp-tools.ts
+import { tool } from 'ai';
+import { z } from 'zod';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+// Connect to MCP server
+async function getMCPClient() {
+  const client = new Client({
+    name: 'ai-chatbot-client',
+    version: '1.0.0',
+  }, {
+    capabilities: {},
+  });
+  
+  const transport = new StdioClientTransport({
+    command: 'deno',
+    args: ['run', '--allow-net', '--allow-env', 'mcp-server.ts'],
+  });
+  
+  await client.connect(transport);
+  return client;
+}
+
+// Convert MCP tools to Vercel AI SDK tools
+export async function createMCPTools() {
+  const client = await getMCPClient();
+  const toolsList = await client.listTools();
+  
+  const tools: Record<string, any> = {};
+  
+  for (const mcpTool of toolsList.tools) {
+    tools[mcpTool.name] = tool({
+      description: mcpTool.description || '',
+      parameters: convertSchema(mcpTool.inputSchema),
+      execute: async (args) => {
+        const result = await client.callTool({
+          name: mcpTool.name,
+          arguments: args,
+        });
+        
+        // Extract text content from MCP result
+        const textContent = result.content
+          .filter((c: any) => c.type === 'text')
+          .map((c: any) => c.text)
+          .join('');
+        
+        return JSON.parse(textContent || '{}');
+      },
+    });
+  }
+  
+  return tools;
+}
+
+function convertSchema(mcpSchema: any): z.ZodSchema {
+  // Convert MCP JSON Schema to Zod
+  // Implementation depends on your schema structure
+}
+```
+
+## Recommendation
+
+- Keep Vercel AI SDK tools for now (simpler, works well)
+- Use Redis streams for resumability (independent of tool calling)
+- Consider MCP later if you need external tool servers or better separation
+
+Why:
+1. Vercel AI SDK tools already work
+2. MCP adds complexity without clear benefits here
+3. Redis streams solve the long-running request issue
+4. You can add MCP later without breaking changes
+
+## Architecture for long-running requests
+
+```
+┌──────────────────┐
+│  AI-Chatbot      │
+│  (Next.js)       │
+└────────┬─────────┘
+         │
+         │ POST /api/chat
+         │ (with tools)
+         │
+┌────────▼──────────────────────┐
+│  Deno Backend                  │
+│  ┌──────────────────────────┐  │
+│  │  Tool Handlers           │  │
+│  │  (createDocument, etc.)   │  │
+│  └──────────────────────────┘  │
+│  ┌──────────────────────────┐  │
+│  │  Redis Stream Manager     │  │
+│  │  - Store chunks in Redis │  │
+│  │  - Enable resume          │  │
+│  └──────────────────────────┘  │
+└─────────────────────────────────┘
+         │
+         │ Resume via
+         │ GET /api/chat/[id]/stream
+         │
+┌────────▼────────┐
+│  Redis           │
+│  (chunks buffer) │
+└─────────────────┘
+```
+
+## Final answer
+
+- Yes, you can implement MCP on the Deno server, but it requires bridging to Vercel AI SDK tools.
+- Yes, you can use Redis streams for resumability independently of MCP.
+- The current system uses Vercel AI SDK's native tool calling, not MCP.
+- Recommendation: implement Redis streams first, then consider MCP if needed for external tool servers.
+
+Should I help implement the Redis stream resumability mechanism, or do you want to proceed with MCP integration?
