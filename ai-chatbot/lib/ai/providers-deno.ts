@@ -154,14 +154,20 @@ function validateAndEnqueue(
   lineNumber: string
 ): void {
   try {
+    // Log tool-call structure before validation
+    console.log(`[IMPORTANT][providers-deno.ts][158] Validating part: ${JSON.stringify(part)}`);
+    
     const validatedPart = streamPartSchema.parse(part);
-    console.log(`[providers-deno.ts][${lineNumber}] Validated stream part:`, {
-      type: validatedPart.type,
-      id: "id" in validatedPart ? validatedPart.id : undefined,
-    });
+
     controller.enqueue(validatedPart as LanguageModelV2StreamPart);
   } catch (error) {
-    console.error(`[providers-deno.ts][${lineNumber}] Stream part validation failed:`, error);
+    // Enhanced error logging with tool-call structure
+    if (part && typeof part === "object" && (part as any).type === "tool-call") {
+      const toolCallPart = part as any;
+      console.error(`[providers-deno.ts][${lineNumber}] Stream part validation failed (tool-call) - part: ${JSON.stringify(part)}, args: ${JSON.stringify(toolCallPart.args)}, input: ${JSON.stringify(toolCallPart.input)}, error:`, error);
+    } else {
+      console.error(`[providers-deno.ts][${lineNumber}] Stream part validation failed:`, error, `part:`, part);
+    }
     throw new Error(
       `[providers-deno.ts] Invalid stream part at ${lineNumber}: ${error instanceof Error ? error.message : "Unknown error"}`
     );
@@ -203,19 +209,8 @@ export function createDenoLanguageModel(
           providerModelId,
           ...options,
         };
-        console.log("[providers-deno.ts][115] Starting doStream request to:", `${DENO_BACKEND_URL}/api/chat/stream`);
-        console.log("[providers-deno.ts][116] Request payload:", {
-          providerModelId,
-          messageCount: options.messages?.length || 0,
-          messages: options.messages?.map((m: { role: string; content: string }) => ({
-            role: m.role,
-            contentPreview: typeof m.content === "string" ? m.content.substring(0, 50) : String(m.content).substring(0, 50),
-          })),
-          hasSystem: !!options.system,
-          systemPreview: options.system?.substring(0, 50),
-          maxTokens: options.maxTokens,
-          temperature: options.temperature,
-        });
+
+        console.log("[IMPORTANT][providers-deno.ts][116] Request payload:", JSON.stringify(requestBody));
 
         const response = await fetch(`${DENO_BACKEND_URL}/api/chat/stream`, {
           method: "POST",
@@ -225,9 +220,8 @@ export function createDenoLanguageModel(
           body: JSON.stringify(requestBody),
         });
 
-        console.log("[providers-deno.ts][141] Response status:", response.status, response.ok ? "OK" : "ERROR");
-        console.log("[providers-deno.ts][142] Response headers:", Object.fromEntries(response.headers.entries()));
 
+        console.log("[IMPORTANT][providers-deno.ts][141] Response:", JSON.stringify(response));
         if (!response.ok) {
           const errorText = await response.text().catch(() => response.statusText);
           throw new Error(
@@ -239,7 +233,7 @@ export function createDenoLanguageModel(
           throw new Error("[providers-deno.ts] No response body from Deno backend");
         }
 
-        console.log("[providers-deno.ts][155] Creating ReadableStream");
+
         /**
          * SSE STREAM PROCESSING:
          * 
@@ -262,7 +256,6 @@ export function createDenoLanguageModel(
               const decoder = new TextDecoder();
               let buffer = "";
 
-              console.log("[providers-deno.ts][163] Starting SSE stream read");
               /**
                * STATE TRACKING:
                * - currentMessageId: Tracks which message we're currently streaming
@@ -277,12 +270,12 @@ export function createDenoLanguageModel(
                 while (true) {
                   const { done, value } = await reader.read();
                   if (done) {
-                    console.log("[providers-deno.ts][168] Stream read complete, processing remaining buffer");
+                    
                     break;
                   }
 
                   const chunk = decoder.decode(value, { stream: true });
-                  console.log(`[providers-deno.ts][172] Raw chunk received (${chunk.length} bytes):`, chunk.substring(0, 200));
+                  
                   
                   /**
                    * SSE MESSAGE EXTRACTION:
@@ -299,8 +292,20 @@ export function createDenoLanguageModel(
                     if (line.trim() && line.startsWith("data: ")) {
                       try {
                         const rawData = line.slice(6); // Remove "data: " prefix
-                        console.log(`[providers-deno.ts][183] Parsing SSE line (${rawData.length} chars):`, rawData.substring(0, 200));
+                        
                         const data = JSON.parse(rawData);
+                        
+                        // Log parsed data, especially tool-call structures
+                        if (data.type === "tool-call") {
+                          console.log(`[LINE 287][providers-deno.ts] Parsed tool-call - args: ${JSON.stringify(data.args)}, input: ${JSON.stringify(data.input)}, hasArgs: ${data.args !== undefined}, hasInput: ${data.input !== undefined}`);
+                        }
+
+                        // Skip artifact-specific chunks (they're handled separately by artifact system)
+                        if (data.type && data.type.startsWith("data-")) {
+                          // These are artifact chunks (data-textDelta, data-codeDelta, data-finish, etc.)
+                          // They're not part of the AI SDK stream schema, so skip them
+                          continue;
+                        }
 
                         // Normalize data format for validation
                         let normalizedData: unknown = data;
@@ -327,7 +332,7 @@ export function createDenoLanguageModel(
                           // If this is a new message ID, emit text-start first
                           if (currentMessageId !== messageId || !hasStartedText) {
                             // Emit text-start for the new message
-                            console.log("[providers-deno.ts][196] Emitting text-start for message:", messageId);
+                            
                             validateAndEnqueue(controller, {
                               type: "text-start",
                               id: messageId,
@@ -347,14 +352,6 @@ export function createDenoLanguageModel(
                           };
                         }
 
-                        console.log(`[providers-deno.ts][212] Parsed chunk:`, {
-                          type: data.type,
-                          hasDelta: !!(data.delta || data.textDelta),
-                          deltaPreview: (data.delta || data.textDelta || "").substring(0, 50),
-                          finishReason: data.finishReason,
-                          hasUsage: !!data.usage,
-                        });
-
                         /**
                          * FINISH EVENT HANDLING:
                          * 
@@ -373,7 +370,6 @@ export function createDenoLanguageModel(
                         if (data.type === "finish") {
                           // Emit text-end for any active message before finish
                           if (hasStartedText && currentMessageId) {
-                            console.log("[providers-deno.ts][223] Emitting text-end before finish for message:", currentMessageId);
                             validateAndEnqueue(controller, {
                               type: "text-end",
                               id: currentMessageId,
@@ -393,10 +389,30 @@ export function createDenoLanguageModel(
                             },
                           }, "232");
 
-                          console.log("[providers-deno.ts][238] Finish event received, closing stream");
                           controller.close();
                           return;
                         } else {
+                          // Log tool-call structure before validation/enqueue
+                          if (data.type === "tool-call") {
+                            console.log(`[LINE 382][providers-deno.ts] Tool-call before validation - data: ${JSON.stringify(data)}, normalizedData: ${JSON.stringify(normalizedData)}`);
+                            // Normalize tool-call: ensure args field exists (use input if args missing)
+                            if (data.type === "tool-call" && normalizedData && typeof normalizedData === "object") {
+                              const toolCallData = normalizedData as any;
+                              if (toolCallData.args === undefined && toolCallData.input !== undefined) {
+                                console.log(`[LINE 382][providers-deno.ts] Tool-call missing args, using input field`);
+                                normalizedData = {
+                                  ...toolCallData,
+                                  args: toolCallData.input,
+                                };
+                              } else if (toolCallData.args === undefined && toolCallData.input === undefined) {
+                                console.log(`[LINE 382][providers-deno.ts] Tool-call missing both args and input, using empty object`);
+                                normalizedData = {
+                                  ...toolCallData,
+                                  args: {},
+                                };
+                              }
+                            }
+                          }
                           // Validate and enqueue other stream parts (text-delta, tool-call, etc.)
                           validateAndEnqueue(controller, normalizedData, "242");
                         }
@@ -419,7 +435,7 @@ export function createDenoLanguageModel(
                  * same logic as the main loop to ensure no events are missed.
                  */
                 if (buffer.trim()) {
-                  console.log("[providers-deno.ts][228] Processing remaining buffer:", buffer.substring(0, 100));
+                  
                   const finalLines = buffer.split("\n\n");
                   for (const line of finalLines) {
                     if (line.trim() && line.startsWith("data: ")) {
@@ -427,6 +443,18 @@ export function createDenoLanguageModel(
                         const rawData = line.slice(6);
                         console.log("[providers-deno.ts][235] Parsing remaining buffer line:", rawData.substring(0, 200));
                         const data = JSON.parse(rawData);
+                        
+                        // Log parsed data, especially tool-call structures
+                        if (data.type === "tool-call") {
+                          console.log(`[LINE 435][providers-deno.ts] Parsed tool-call from buffer - args: ${JSON.stringify(data.args)}, input: ${JSON.stringify(data.input)}, hasArgs: ${data.args !== undefined}, hasInput: ${data.input !== undefined}`);
+                        }
+
+                        // Skip artifact-specific chunks (they're handled separately by artifact system)
+                        if (data.type && data.type.startsWith("data-")) {
+                          // These are artifact chunks (data-textDelta, data-codeDelta, data-finish, etc.)
+                          // They're not part of the AI SDK stream schema, so skip them
+                          continue;
+                        }
 
                         // Normalize data format for validation
                         let normalizedData: unknown = data;
@@ -438,7 +466,7 @@ export function createDenoLanguageModel(
                           // If this is a new message ID, emit text-start first
                           if (currentMessageId !== messageId || !hasStartedText) {
                             // Emit text-start for the new message
-                            console.log("[providers-deno.ts][248] Emitting text-start for message (remaining buffer):", messageId);
+                            
                             validateAndEnqueue(controller, {
                               type: "text-start",
                               id: messageId,
@@ -460,7 +488,6 @@ export function createDenoLanguageModel(
                         if (data.type === "finish") {
                           // Emit text-end for any active message before finish
                           if (hasStartedText && currentMessageId) {
-                            console.log("[providers-deno.ts][268] Emitting text-end before finish for message (remaining buffer):", currentMessageId);
                             validateAndEnqueue(controller, {
                               type: "text-end",
                               id: currentMessageId,
@@ -480,10 +507,30 @@ export function createDenoLanguageModel(
                             },
                           }, "277");
 
-                          console.log("[providers-deno.ts][283] Finish event received in remaining buffer, closing stream");
                           controller.close();
                           return;
                         } else {
+                          // Log tool-call structure before validation/enqueue
+                          if (data.type === "tool-call") {
+                            console.log(`[LINE 474][providers-deno.ts] Tool-call before validation (buffer) - data: ${JSON.stringify(data)}, normalizedData: ${JSON.stringify(normalizedData)}`);
+                            // Normalize tool-call: ensure args field exists (use input if args missing)
+                            if (data.type === "tool-call" && normalizedData && typeof normalizedData === "object") {
+                              const toolCallData = normalizedData as any;
+                              if (toolCallData.args === undefined && toolCallData.input !== undefined) {
+                                console.log(`[LINE 474][providers-deno.ts] Tool-call missing args, using input field`);
+                                normalizedData = {
+                                  ...toolCallData,
+                                  args: toolCallData.input,
+                                };
+                              } else if (toolCallData.args === undefined && toolCallData.input === undefined) {
+                                console.log(`[LINE 474][providers-deno.ts] Tool-call missing both args and input, using empty object`);
+                                normalizedData = {
+                                  ...toolCallData,
+                                  args: {},
+                                };
+                              }
+                            }
+                          }
                           // Validate and enqueue other stream parts (text-delta, etc.)
                           validateAndEnqueue(controller, normalizedData, "287");
                         }
@@ -502,43 +549,45 @@ export function createDenoLanguageModel(
                  * This ensures the UI doesn't leave messages in an incomplete state.
                  */
                 if (hasStartedText && currentMessageId) {
-                  console.log("[providers-deno.ts][296] Stream ended without finish, emitting text-end for message:", currentMessageId);
+                  
                   validateAndEnqueue(controller, {
                     type: "text-end",
                     id: currentMessageId,
                   }, "300");
                 }
 
-                console.log("[providers-deno.ts][304] Stream reading completed");
+                
                 controller.close();
               } catch (error) {
-                console.error("[providers-deno.ts][270] Error in stream reading:", error);
+                console.error(`[LINE 501][providers-deno.ts] Error in stream reading:`, error instanceof Error ? error.message : String(error), `error:`, error);
                 controller.error(error);
               } finally {
                 try {
-                  console.log("[providers-deno.ts][274] Cleaning up stream reader");
+                  
                   await reader.cancel();
                 } catch (cancelError) {
                   console.log("[providers-deno.ts][277] Reader cancel ignored (already closed):", cancelError);
                 }
                 reader.releaseLock();
-                console.log("[providers-deno.ts][280] Stream reader lock released");
+                
               }
             } catch (error) {
-              console.error("[providers-deno.ts][283] Error in stream start:", error);
+              console.error(`[LINE 514][providers-deno.ts] Error in stream start:`, error instanceof Error ? error.message : String(error), `error:`, error);
               controller.error(error);
             }
           },
         });
 
-        console.log("[providers-deno.ts][289] ReadableStream created");
+        
         return {
           stream,
           rawCall: { rawPrompt: null, rawSettings: {} },
         };
       } catch (error) {
         console.error(
-          "[providers-deno.ts][295] Error in doStream:",
+          `[LINE 526][providers-deno.ts] Error in doStream:`,
+          error instanceof Error ? error.message : String(error),
+          `error:`,
           error
         );
         throw error;
@@ -579,7 +628,9 @@ export function createDenoLanguageModel(
         };
       } catch (error) {
         console.error(
-          "[providers-deno.ts][408] Error in doGenerate:",
+          `[LINE 567][providers-deno.ts] Error in doGenerate:`,
+          error instanceof Error ? error.message : String(error),
+          `error:`,
           error
         );
         throw error;

@@ -3,6 +3,7 @@
   "specifiers": {
     "jsr:@oak/commons@1": "1.0.1",
     "jsr:@oak/oak@*": "17.1.5",
+    "jsr:@oak/oak@^17.1.5": "17.1.5",
     "jsr:@std/assert@1": "1.0.15",
     "jsr:@std/bytes@1": "1.0.6",
     "jsr:@std/crypto@1": "1.0.5",
@@ -12,6 +13,7 @@
     "jsr:@std/internal@^1.0.10": "1.0.12",
     "jsr:@std/media-types@1": "1.1.0",
     "jsr:@std/path@1": "1.1.2",
+    "jsr:@zod/zod@^4.0.5": "4.1.12",
     "npm:@types/node@*": "22.15.15",
     "npm:@upstash/redis@^1.35.1": "1.35.5",
     "npm:ethers@^6.15.0": "6.15.0",
@@ -72,6 +74,9 @@
       "dependencies": [
         "jsr:@std/internal"
       ]
+    },
+    "@zod/zod@4.1.12": {
+      "integrity": "5876ed4c6d44673faf5120f0a461a2ada2eb6c735329d3ebaf5ba1fc08387695"
     }
   },
   "npm": {

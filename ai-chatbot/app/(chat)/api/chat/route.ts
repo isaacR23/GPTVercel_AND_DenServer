@@ -146,8 +146,10 @@ export async function POST(request: Request) {
     const messagesFromDb = await getMessagesByChatId({ id });
     const uiMessages = [...convertToUIMessages(messagesFromDb), message];
 
+    console.log(`[IMPORTANT][app/(chat)/api/chat/route.ts][LN:149] uiMessages: ${JSON.stringify(uiMessages)}`);
     const { longitude, latitude, city, country } = geolocation(request);
 
+    console.log(`[IMPORTANT][app/(chat)/api/chat/route.ts][LN:152] longitude: ${longitude}, latitude: ${latitude}, city: ${city}, country: ${country}`);
     const requestHints: RequestHints = {
       longitude,
       latitude,
@@ -175,16 +177,8 @@ export async function POST(request: Request) {
 
     const stream = createUIMessageStream({
       execute: ({ writer: dataStream }) => {
-        console.log("[route.ts][178] Calling streamText() with model:", selectedChatModel);
-        const model = myProvider.languageModel(selectedChatModel);
-        console.log("[route.ts][180] Model object:", {
-          provider: model.provider,
-          modelId: model.modelId,
-          specificationVersion: model.specificationVersion,
-        });
-        
         const result = streamText({
-          model,
+          model: myProvider.languageModel(selectedChatModel),
           system: systemPrompt({ selectedChatModel, requestHints }),
           messages: convertToModelMessages(uiMessages),
           stopWhen: stepCountIs(5),
@@ -212,7 +206,6 @@ export async function POST(request: Request) {
             functionId: "stream-text",
           },
           onFinish: async ({ usage }) => {
-            console.log("[route.ts][237] streamText onFinish called with usage:", usage);
             try {
               const providers = await getTokenlensCatalog();
               const modelId =
@@ -246,22 +239,13 @@ export async function POST(request: Request) {
           },
         });
 
-        console.log("[route.ts][249] streamText() returned result");
-        console.log("[route.ts][250] result object keys:", Object.keys(result));
-        
-        console.log("[route.ts][255] Calling toUIMessageStream()");
-        const uiMessageStream = result.toUIMessageStream({
-          sendReasoning: true,
-        });
-        console.log("[route.ts][259] toUIMessageStream() returned, type:", typeof uiMessageStream);
-        console.log("[route.ts][260] Merging to dataStream");
-        
-        dataStream.merge(uiMessageStream);
-        console.log("[route.ts][263] toUIMessageStream() merged to dataStream");
-        
-        console.log("[route.ts][265] Calling consumeStream() after merge");
         result.consumeStream();
-        console.log("[route.ts][267] consumeStream() called");
+
+        dataStream.merge(
+          result.toUIMessageStream({
+            sendReasoning: true,
+          })
+        );
       },
       generateId: generateUUID,
       onFinish: async ({ messages }) => {

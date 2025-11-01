@@ -1,3 +1,5 @@
+import { gateway } from "@ai-sdk/gateway";
+
 import {
   customProvider,
   extractReasoningMiddleware,
@@ -14,6 +16,7 @@ export const myProvider = isTestEnvironment
         reasoningModel,
         titleModel,
       } = require("./models.mock");
+
       return customProvider({
         languageModels: {
           "chat-model": chatModel,
